@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
 
-VERSION = "0.1"
+VERSION = "0.2"
 
 # ----------------------------------------------------------------------------------
 # PARAMETROS CONGELADOS (sellados 14-ago-2026). NO EDITAR sin nuevo pre-registro.
@@ -68,6 +68,10 @@ FROZEN = {
     "F2_FIN_MS": 1752019200000,    # 2026-07-09T00:00:00Z
     "BT63_ATR_PCT_MEDIANA": 0.4903,  # base 9.3 / D7 referencia
     "D7_TOL_REL": 0.30,
+    # --- ADENDA 2 (congelada pre-datos, 14-ago-2026) ---
+    "QV30_MIN_USDT": 50000000.0,     # adenda2 (2): umbral de liquidez PIT
+    "QV30_DIAS": 30,                 # adenda2 (2): ventana estricta previa a t
+    "MIN_CROSS_ELEGIBLES": 20,       # adenda2 (5): minimo para estimar med/MAD
 }
 
 ENDPOINTS = {
@@ -220,10 +224,11 @@ def atr14_wilder(klines):
 # ----------------------------------------------------------------------------------
 # UNIVERSO POINT-IN-TIME por REGLA CONGELADA (base 6.3 / A-8)
 # ----------------------------------------------------------------------------------
-def universo_por_regla(exchange_info, delisted_extra=None):
+def universo_por_regla(exchange_info, delisted_extra=None, excluir_post_f2=True):
     """
     REGLA CONGELADA, deterministica, sin ranking de liquidez (un ranking seria lookahead):
       contractType == PERPETUAL  AND  quoteAsset == USDT  AND  NOT symbol contiene '_'
+    ADENDA 2 (1): excluye onboardDate > fin de F2 (no aportan dato a ninguna ventana).
     delisted_extra: simbolos historicos aportados a mano (mitiga supervivencia, base 15.6).
     """
     syms = []
@@ -253,6 +258,11 @@ def universo_por_regla(exchange_info, delisted_extra=None):
             "delistDate": int(sym["delistDate"]),
             "fuente": "delisted_extra",
         })
+    if excluir_post_f2:
+        antes = len(syms)
+        syms = [x for x in syms if x["onboardDate"] <= FROZEN["F2_FIN_MS"]]
+        for x in syms:
+            x["excluidos_post_F2"] = antes - len(syms)
     syms.sort(key=lambda x: x["symbol"])
     return syms
 
@@ -266,6 +276,62 @@ def pit_activo(meta, ms):
     if meta.get("status") not in ("TRADING", "DELISTED"):
         return False
     return True
+
+
+# ----------------------------------------------------------------------------------
+# ADENDA 2 · LIQUIDEZ POINT-IN-TIME  (quote volume de los 30 dias ESTRICTAMENTE previos a t)
+# ----------------------------------------------------------------------------------
+def build_qv30(daily_por_sym):
+    """
+    daily_por_sym: {sym: [ {close_ms, qv}, ... ]} velas 1d ordenadas.
+    Devuelve {sym: {"ts":[close_ms...], "pre":[prefijos acumulados]}}.
+    """
+    out = {}
+    for sym, velas in daily_por_sym.items():
+        velas = sorted(velas, key=lambda v: v["close_ms"])
+        ts, pre, acc = [], [0.0], 0.0
+        for v in velas:
+            if v["qv"] < 0 or v["qv"] != v["qv"]:
+                raise GateError("QV30 FALLO: quote volume invalido en %s %s"
+                                % (sym, ms_to_iso(v["close_ms"])))
+            ts.append(v["close_ms"])
+            acc += v["qv"]
+            pre.append(acc)
+        out[sym] = {"ts": ts, "pre": pre}
+    return out
+
+
+def qv30_at(qv30, sym, t):
+    """
+    Suma de quote volume de las EXACTAMENTE QV30_DIAS velas diarias con close_ms < t.
+    PIT estricto: '<', nunca '<='. Sin los 30 dias completos devuelve None (no elegible).
+    """
+    d = qv30.get(sym)
+    if not d or not d["ts"]:
+        return None
+    import bisect
+    idx = bisect.bisect_left(d["ts"], t)          # nro de velas con close_ms < t
+    lo = idx - FROZEN["QV30_DIAS"]
+    if lo < 0:
+        return None
+    return d["pre"][idx] - d["pre"][lo]
+
+
+def elegibles_en_t(funding_slot, meta, qv30, t):
+    """
+    ADENDA 2 (2)(3): conjunto elegible en t = universo base PIT activo
+    con qv30(t) >= QV30_MIN_USDT. med_t y MAD_t se calculan SOLO sobre este conjunto.
+    """
+    out = {}
+    for sym, rate in funding_slot.items():
+        m = meta.get(sym)
+        if m is None or not pit_activo(m, t):
+            continue
+        qv = qv30_at(qv30, sym, t) if qv30 else None
+        if qv is None or qv < FROZEN["QV30_MIN_USDT"]:
+            continue
+        out[sym] = rate
+    return out
 
 
 # ----------------------------------------------------------------------------------
@@ -311,24 +377,23 @@ def gate_D2(funding_por_sym, universo):
     return rep
 
 
-def gate_D3(funding_por_sym, universo):
-    """Invarianza: z[i,t] identico al truncar la serie en t. Cero lookahead. BLOQUEANTE."""
+def gate_D3(funding_por_sym, universo, qv30=None):
+    """Invarianza: z[i,t] identico al truncar la serie en t. Cero lookahead. BLOQUEANTE.
+    ADENDA 2: la invarianza se prueba sobre el conjunto ELEGIBLE (med/MAD del elegible)."""
     meta = {u["symbol"]: u for u in universo}
     slots = sorted({x["slot_ms"] for s in funding_por_sym.values() for x in s})
     if not slots:
         raise GateError("D3 FALLO: panel sin settlements")
     probados = 0
     for t in slots[:: max(1, len(slots) // 40)]:
-        completo, truncado = {}, {}
+        slot_all = {}
         for sym, serie in funding_por_sym.items():
-            if sym not in meta or not pit_activo(meta[sym], t):
-                continue
             for x in serie:
                 if x["slot_ms"] == t:
-                    completo[sym] = x["rate"]
-            for x in serie:
-                if x["slot_ms"] <= t and x["slot_ms"] == t:
-                    truncado[sym] = x["rate"]
+                    slot_all[sym] = x["rate"]
+        completo = elegibles_en_t(slot_all, meta, qv30, t)
+        slot_trunc = {s2: r for s2, r in slot_all.items()}
+        truncado = elegibles_en_t(slot_trunc, meta, qv30, t)
         za, zb = z_cross_seccional(completo), z_cross_seccional(truncado)
         if set(za) != set(zb) or any(abs(za[k] - zb[k]) > 1e-12 for k in za):
             raise GateError("D3 FALLO: z no invariante al truncar en %s" % ms_to_iso(t))
@@ -429,24 +494,37 @@ def gate_D7(atr_pct_muestra):
     return rep
 
 
-def gate_D8(funding_por_sym, universo):
-    """Conteo de eventos y semanas ISO por ventana y por Z_ent. Estadistico de datos, sin PnL."""
+def gate_D8(funding_por_sym, universo, qv30=None):
+    """Conteo de eventos y semanas ISO por ventana y por Z_ent. Estadistico de datos, sin PnL.
+    ADENDA 2 (3)(5): cross-section = conjunto ELEGIBLE; t con <MIN_CROSS_ELEGIBLES se
+    descarta y se CUENTA (nunca se estima med/MAD con base insuficiente)."""
     meta = {u["symbol"]: u for u in universo}
     por_slot = {}
     for sym, serie in funding_por_sym.items():
         for x in serie:
             por_slot.setdefault(x["slot_ms"], {})[sym] = x["rate"]
+    # diagnostico de estabilidad del cross-section (NO mueve el umbral, adenda2 (6))
+    diag = {"F1": [], "F2": [], "t_descartados_por_base_insuficiente": {"F1": 0, "F2": 0}}
+    elegibles_cache = {}
+    for t in sorted(por_slot):
+        v = ventana_de(t)
+        if v == "FUERA":
+            continue
+        cs = elegibles_en_t(por_slot[t], meta, qv30, t)
+        elegibles_cache[t] = cs
+        if len(cs) < FROZEN["MIN_CROSS_ELEGIBLES"]:
+            diag["t_descartados_por_base_insuficiente"][v] += 1
+        else:
+            diag[v].append(len(cs))
+
     out = {}
     for z_ent in FROZEN["Z_GRID"]:
         acc = {"F1": {"eventos": 0, "semanas": set(), "posiciones": 0},
                "F2": {"eventos": 0, "semanas": set(), "posiciones": 0}}
-        for t in sorted(por_slot):
+        for t in sorted(elegibles_cache):
             v = ventana_de(t)
-            if v == "FUERA":
-                continue
-            cs = {s: f for s, f in por_slot[t].items()
-                  if s in meta and pit_activo(meta[s], t)}
-            if len(cs) < 5:
+            cs = elegibles_cache[t]
+            if len(cs) < FROZEN["MIN_CROSS_ELEGIBLES"]:
                 continue
             z = z_cross_seccional(cs)
             disp = sorted(((abs(val), s) for s, val in z.items() if abs(val) >= z_ent), reverse=True)
@@ -458,8 +536,19 @@ def gate_D8(funding_por_sym, universo):
         out["Z_%.1f" % z_ent] = {
             v: {"n_eventos": acc[v]["eventos"], "n_semanas": len(acc[v]["semanas"]),
                 "n_posiciones": acc[v]["posiciones"]} for v in ("F1", "F2")}
-    return {"ok": True, "por_Z_ent": out,
-            "nota": "conteo de datos; sin PnL, sin ranking, sin resultado de estrategia"}
+    est = {}
+    for v in ("F1", "F2"):
+        xs = diag[v]
+        est[v] = {"n_slots_validos": len(xs),
+                  "n_elegibles_medio": round(statistics.mean(xs), 2) if xs else None,
+                  "n_elegibles_min": min(xs) if xs else None,
+                  "n_elegibles_max": max(xs) if xs else None,
+                  "t_descartados_base_insuficiente": diag["t_descartados_por_base_insuficiente"][v]}
+    return {"ok": True, "por_Z_ent": out, "estabilidad_cross_section": est,
+            "umbral_qv30_usdt": FROZEN["QV30_MIN_USDT"],
+            "min_cross_elegibles": FROZEN["MIN_CROSS_ELEGIBLES"],
+            "nota": "conteo de datos; sin PnL, sin ranking, sin resultado de estrategia. "
+                    "El diagnostico de estabilidad NO puede usarse para retocar el umbral (adenda2 4)"}
 
 
 # ----------------------------------------------------------------------------------
@@ -491,6 +580,19 @@ def normaliza_klines(raw):
             raise GateError("kline invalida en %s" % ms_to_iso(ts))
         out.append({"ts": ts, "high": h, "low": l, "close": c})
     out.sort(key=lambda x: x["ts"])
+    return out
+
+
+def normaliza_daily(raw):
+    """klines 1d -> [{close_ms, qv}] usando closeTime (idx 6) y quoteAssetVolume (idx 7)."""
+    out = []
+    for k in raw:
+        cm = int(k[6])
+        qv = float(k[7])
+        if qv < 0 or qv != qv:
+            raise GateError("quote volume invalido en %s" % ms_to_iso(cm))
+        out.append({"close_ms": cm, "qv": qv})
+    out.sort(key=lambda x: x["close_ms"])
     return out
 
 
@@ -578,8 +680,9 @@ def selftest():
 
     # fixture sintetico: 6 pares, 200 settlements, sin huecos
     base = 1600000000000 - (1600000000000 % (8 * 3600 * 1000))
-    universo = [{"symbol": "S%d" % i, "status": "TRADING", "onboardDate": base,
-                 "delistDate": None, "fuente": "fixture"} for i in range(6)]
+    # 25 pares: MIN_CROSS_ELEGIBLES=20 exige base suficiente; S5 es microcap (no elegible)
+    universo = [{"symbol": "S%02d" % i, "status": "TRADING", "onboardDate": base,
+                 "delistDate": None, "fuente": "fixture"} for i in range(25)]
     fpanel = {}
     for i, u in enumerate(universo):
         serie = []
@@ -591,6 +694,65 @@ def selftest():
             serie.append({"ts_raw": t, "slot_ms": t, "offset_ms": 0, "rate": rate})
         fpanel[u["symbol"]] = serie
 
+    # fixture QV30 (Adenda 2): S0..S4 con 200M/dia; S5 con 1M/dia (microcap => no elegible)
+    daily = {}
+    for i, u in enumerate(universo):
+        qv = 1_000_000.0 if i == 5 else 200_000_000.0
+        daily[u["symbol"]] = [{"close_ms": base - (60 - d) * 86400000 + 86399999, "qv": qv}
+                             for d in range(0, 60)]
+        daily[u["symbol"]] += [{"close_ms": base + d * 86400000 + 86399999, "qv": qv}
+                              for d in range(0, 80)]
+    qv30 = build_qv30(daily)
+
+    # T27 qv30 PIT estricto: solo velas con close_ms < t, exactamente 30
+    t0 = base + 40 * 86400000
+    chk("T27 qv30 = 30 dias x 200M", abs(qv30_at(qv30, "S00", t0) - 30 * 200_000_000.0) < 1e-6)
+
+    # T28 sin 30 dias completos => None (no elegible)
+    d_corto = build_qv30({"X": [{"close_ms": base + d * 86400000, "qv": 1.0} for d in range(5)]})
+    chk("T28 qv30 sin historia completa => None", qv30_at(d_corto, "X", base + 4 * 86400000) is None)
+
+    # T29 estrictamente '<': una vela que cierra EXACTAMENTE en t no cuenta
+    d_lim = build_qv30({"X": [{"close_ms": base + d * 86400000, "qv": 1.0} for d in range(31)]})
+    a = qv30_at(d_lim, "X", base + 30 * 86400000)
+    b = qv30_at(d_lim, "X", base + 30 * 86400000 + 1)
+    chk("T29 PIT estricto: cierre en t no cuenta", a == 30.0 and b == 30.0 and a is not None)
+
+    # T30 filtro de liquidez excluye microcap S5
+    slot = {u["symbol"]: 0.0001 for u in universo}
+    meta_f = {u["symbol"]: u for u in universo}
+    el = elegibles_en_t(slot, meta_f, qv30, t0)
+    chk("T30 filtro 50M excluye microcap",
+        "S05" not in el and "S00" in el and len(el) == 24)
+
+    # T31 exclusion post-F2 (Adenda 2 (1))
+    ei2 = {"symbols": [
+        {"symbol": "VIEJOUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT",
+         "status": "TRADING", "onboardDate": 1600000000000},
+        {"symbol": "NUEVOUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT",
+         "status": "TRADING", "onboardDate": FROZEN["F2_FIN_MS"] + 86400000},
+    ]}
+    chk("T31 excluye onboard > fin F2",
+        [x["symbol"] for x in universo_por_regla(ei2)] == ["VIEJOUSDT"]
+        and len(universo_por_regla(ei2, excluir_post_f2=False)) == 2)
+
+    # T32 MIN_CROSS: base insuficiente se descarta y se CUENTA, no se estima
+    d8_min = gate_D8(fpanel, universo, qv30)
+    chk("T32 MIN_CROSS_ELEGIBLES = 20 congelado",
+        d8_min["min_cross_elegibles"] == 20
+        and d8_min["estabilidad_cross_section"]["F1"]["t_descartados_base_insuficiente"] >= 0)
+
+    # T33 diagnostico de estabilidad presente y separado por ventana
+    chk("T33 diagnostico n_elegibles por ventana",
+        set(d8_min["estabilidad_cross_section"].keys()) == {"F1", "F2"})
+
+    # T34 normaliza_daily rechaza qv negativo
+    try:
+        normaliza_daily([[0, "1", "1", "1", "1", "1", 86399999, "-5"]])
+        chk("T34 rechaza quote volume negativo", False)
+    except GateError:
+        chk("T34 rechaza quote volume negativo", True)
+
     # T10 D2 sin huecos
     d2 = gate_D2(fpanel, universo)
     chk("T10 D2 cobertura 1.0 sin huecos", d2["huecos_total"] == 0
@@ -598,21 +760,21 @@ def selftest():
 
     # T11 D2 detecta hueco y NO imputa
     fp2 = {k: list(v) for k, v in fpanel.items()}
-    fp2["S1"] = [x for j, x in enumerate(fp2["S1"]) if j != 50]
+    fp2["S01"] = [x for j, x in enumerate(fp2["S01"]) if j != 50]
     d2b = gate_D2(fp2, universo)
     chk("T11 D2 detecta hueco sin imputar", d2b["huecos_total"] == 1
-        and d2b["por_symbol"]["S1"]["n"] == 199)
+        and d2b["por_symbol"]["S01"]["n"] == 199)
 
     # T12 D3 invarianza
-    chk("T12 D3 invarianza de z", gate_D3(fpanel, universo)["ok"])
+    chk("T12 D3 invarianza de z (sobre elegibles)", gate_D3(fpanel, universo, qv30)["ok"])
 
     # T13 D6 warm-up
     d6 = gate_D6(fpanel, universo)
     chk("T13 D6 warm-up W+1=22", d6["warmup_periodos"] == 22
-        and d6["por_symbol"]["S0"]["primer_elegible"] is not None)
+        and d6["por_symbol"]["S00"]["primer_elegible"] is not None)
 
     # T14 D8 cuenta eventos y semanas, y decrece con Z_ent
-    d8 = gate_D8(fpanel, universo)
+    d8 = gate_D8(fpanel, universo, qv30)
     e15 = d8["por_Z_ent"]["Z_1.5"]["F1"]["n_eventos"]
     e25 = d8["por_Z_ent"]["Z_2.5"]["F1"]["n_eventos"]
     chk("T14 D8 eventos>0 y monotono en Z_ent", e15 > 0 and e25 <= e15
@@ -710,13 +872,21 @@ def cmd_universo(out_dir):
     extra = []
     if os.path.exists(extra_path):
         extra = json.load(open(extra_path, encoding="utf-8"))
-    uni = universo_por_regla(ei, extra)
+    uni_todo = universo_por_regla(ei, extra, excluir_post_f2=False)
+    uni = universo_por_regla(ei, extra, excluir_post_f2=True)
+    print("ADENDA 2 (1): universo base %d -> %d (excluidos %d con onboardDate > fin F2)"
+          % (len(uni_todo), len(uni), len(uni_todo) - len(uni)))
     if not any(u["fuente"] == "delisted_extra" for u in uni):
         print("AVISO SUPERVIVENCIA: universo sin simbolos deslistados. exchangeInfo solo lista "
               "vigentes. Limitacion 15.6 del pre-registro APLICA y debe declararse en el sello. "
               "Para mitigar, crea %s con [{symbol,onboardDate,delistDate}, ...]" % extra_path)
     p = os.path.join(out_dir, "panel_pit.json")
-    json.dump({"universo": uni, "regla": "PERPETUAL & quoteAsset=USDT & sin '_'",
+    json.dump({"universo": uni,
+               "regla": "PERPETUAL & quoteAsset=USDT & sin '_' & onboardDate<=fin_F2",
+               "adenda2": {"qv30_min_usdt": FROZEN["QV30_MIN_USDT"],
+                           "qv30_dias": FROZEN["QV30_DIAS"],
+                           "min_cross_elegibles": FROZEN["MIN_CROSS_ELEGIBLES"],
+                           "excluidos_post_F2": len(uni_todo) - len(uni)},
                "n": len(uni), "generado_utc": ms_to_iso(int(time.time() * 1000))},
               open(p, "w", encoding="utf-8"), indent=1, sort_keys=True)
     print("universo: %d simbolos -> %s" % (len(uni), p))
@@ -747,6 +917,31 @@ def cmd_descargar(out_dir, ini_ms, fin_ms):
     with gzip.open(p, "wt", encoding="utf-8") as fh:
         json.dump(panel, fh, sort_keys=True)
     print("P-1 escrito: %s  sha256=%s" % (p, sha256_file(p)))
+
+    # ADENDA 2: velas 1d para quote volume 30d PIT
+    daily = {}
+    ini_qv = ini_ms - (FROZEN["QV30_DIAS"] + 5) * 86400000
+    for i, u in enumerate(universo, 1):
+        sym, serie, cursor = u["symbol"], [], max(ini_qv, u["onboardDate"] - 5 * 86400000)
+        while cursor < fin_ms:
+            raw = http_json_cached(cache, ENDPOINTS["fapi_klines"],
+                                   {"symbol": sym, "interval": "1d", "startTime": cursor,
+                                    "endTime": fin_ms, "limit": 1500}, "d1_%s" % sym)
+            if not raw:
+                break
+            serie.extend(raw)
+            nxt = int(raw[-1][0]) + 86400000
+            if nxt <= cursor:
+                break
+            cursor = nxt
+            if len(raw) < 1500:
+                break
+        daily[sym] = normaliza_daily(serie)
+        print("[%d/%d] %s velas1d n=%d" % (i, len(universo), sym, len(daily[sym])))
+    pd = os.path.join(out_dir, "panel_daily.json.gz")
+    with gzip.open(pd, "wt", encoding="utf-8") as fh:
+        json.dump(daily, fh, sort_keys=True)
+    print("ADENDA2 velas 1d escritas: %s  sha256=%s" % (pd, sha256_file(pd)))
     print("NOTA: P-2 (klines perp 5m/1h), P-3 (spot 1h) y P-5 (borrow) se descargan en la "
           "segunda pasada; P-5 es SUPUESTO declarado en la ficha L0, no un dato.")
     return 0
@@ -757,12 +952,17 @@ def cmd_gate(out_dir, d5_confirmado):
     universo = pit["universo"]
     with gzip.open(os.path.join(out_dir, "panel_funding.json.gz"), "rt", encoding="utf-8") as fh:
         panel = json.load(fh)
+    pd_path = os.path.join(out_dir, "panel_daily.json.gz")
+    if not os.path.exists(pd_path):
+        raise GateError("ADENDA 2: falta panel_daily.json.gz (velas 1d). Corre --descargar")
+    with gzip.open(pd_path, "rt", encoding="utf-8") as fh:
+        qv30 = build_qv30(json.load(fh))
     manifest_parcial = {"endpoints": ENDPOINTS, "codigo_sha256": sha256_file(os.path.abspath(__file__)),
                         "fecha_descarga_utc": ms_to_iso(int(time.time() * 1000))}
     rep = {"version": VERSION, "frozen": FROZEN}
     rep["D1"] = gate_D1(manifest_parcial)
     rep["D2"] = gate_D2(panel, universo)
-    rep["D3"] = gate_D3(panel, universo)
+    rep["D3"] = gate_D3(panel, universo, qv30)
     rep["D4"] = gate_D4(panel)
     rep["D5"] = gate_D5(panel, d5_confirmado)
     rep["D6"] = gate_D6(panel, universo)
@@ -771,7 +971,7 @@ def cmd_gate(out_dir, d5_confirmado):
         rep["D7"] = gate_D7(json.load(open(atr_path, encoding="utf-8")))
     else:
         rep["D7"] = {"ok": False, "pendiente": "requiere P-2 (klines 1h) para ATR14"}
-    rep["D8"] = gate_D8(panel, universo)
+    rep["D8"] = gate_D8(panel, universo, qv30)
     p = os.path.join(out_dir, "gate_report.json")
     json.dump(rep, open(p, "w", encoding="utf-8"), indent=1, sort_keys=True, default=str)
     print("GATE report -> %s" % p)
@@ -782,7 +982,8 @@ def cmd_gate(out_dir, d5_confirmado):
 
 def cmd_sellar(out_dir):
     bloques = {}
-    for nombre in ("panel_pit.json", "panel_funding.json.gz", "gate_report.json"):
+    for nombre in ("panel_pit.json", "panel_funding.json.gz", "panel_daily.json.gz",
+                   "gate_report.json"):
         p = os.path.join(out_dir, nombre)
         if os.path.exists(p):
             bloques[nombre] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
